@@ -180,6 +180,7 @@ def flydsl_a16w4_gemm1(
     shared_tile_k=None,
     shared_k_wave=None,
     fused_shared_w1_scale=None,
+    row_scale=None,
 ):
     """a16w4/a16wi4/a16w16 fused stage1: gate+up GEMM + SiLU -> bf16 intermediate.
 
@@ -212,6 +213,14 @@ def flydsl_a16w4_gemm1(
     the clamp. ``activation_bf16=True`` rounds both GEMM accumulators to bf16
     before this activation. Plain ``silu`` and the default rounding are unchanged.
 
+    ``w_dtype="nvfp4"``: W1 is NVFP4 as checkpoints store it, e2m1 codes
+    ``[E, 2*D_INTER, D_HIDDEN/2]`` uint8 with gate/up rows interleaved (the gate of
+    column c in row 2c, its up in 2c+1), ``w1_scale_u8`` their e4m3 per-1x16 scales
+    ``[E, 2*D_INTER, D_HIDDEN/16]``; gfx950 only. ``row_scale`` (required) is f32
+    ``[sorted_size, 2]``: each sorted row's expert outer scale and routing weight; the
+    accumulators are scaled by the first before the bf16 rounding and the activation
+    by the second after it.
+
     ``fused_shared_w1`` / ``shared_inter_bf16`` (together): the shared-expert prologue (see
     the module docstring); bf16 ``fused_shared_w1``, or fp8 e4m3 with ``fused_shared_w1_scale``
     (MXFP8). ``shared_tile_n`` defaults to ``a16w4_default_shared_tile_n``.
@@ -228,7 +237,7 @@ def flydsl_a16w4_gemm1(
     BM = tile_m
     TILE_K = tile_k
     TILE_N = tile_n
-    if w_dtype in ("fp4", "int4") and (TILE_K <= 0 or TILE_K % 128):
+    if w_dtype in ("fp4", "int4", "nvfp4") and (TILE_K <= 0 or TILE_K % 128):
         raise ValueError(
             f"{w_dtype} TILE_K must be a positive multiple of 128, got {TILE_K}"
         )
@@ -247,6 +256,23 @@ def flydsl_a16w4_gemm1(
         raise NotImplementedError(
             f"a16w4 gemm1 requires D_INTER % TILE_N({TILE_N}) == 0, got D_INTER={D_INTER}"
         )
+
+    rowscale_ptrs = ()
+    if w_dtype == "nvfp4":
+        n_sorted = int(sorted_expert_ids.numel()) * BM
+        if (
+            row_scale is None
+            or row_scale.dtype != torch.float32
+            or not row_scale.is_contiguous()
+            or row_scale.numel() < 2 * n_sorted
+        ):
+            raise ValueError(
+                "w_dtype='nvfp4' needs row_scale, a contiguous float32 "
+                f"[sorted_size, 2] tensor of >= {2 * n_sorted} elements"
+            )
+        rowscale_ptrs = (row_scale.data_ptr(),)
+    elif row_scale is not None:
+        raise ValueError("row_scale is only for w_dtype='nvfp4'")
 
     shared = fused_shared_w1 is not None or shared_inter_bf16 is not None
     sh_tn = None
@@ -344,6 +370,7 @@ def flydsl_a16w4_gemm1(
         _lbeta,
         1.0 / _lbeta,
         float(swiglu_limit),
+        *rowscale_ptrs,
         inter_sorted_bf16.data_ptr(),
         *shared_ptrs,
         torch.cuda.current_stream() if stream is None else stream,
@@ -412,7 +439,7 @@ def flydsl_a16w4_gemm2(
     BM = tile_m
     TILE_N = tile_n
     TILE_K = tile_k
-    if w_dtype in ("fp4", "int4") and (TILE_K <= 0 or TILE_K % 128):
+    if w_dtype in ("fp4", "int4", "nvfp4") and (TILE_K <= 0 or TILE_K % 128):
         raise ValueError(
             f"{w_dtype} TILE_K must be a positive multiple of 128, got {TILE_K}"
         )

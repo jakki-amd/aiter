@@ -451,6 +451,7 @@ class _BCol(NamedTuple):
     sc_blk: object = None  # mxfp4: 32-col e8m0 scale block index
     sc_pack: object = None  # mxfp4: N_Pack half selector (0/1) within that block
     sc_n: object = None  # int4: N index WITHIN the expert
+    sc_row: object = None  # nvfp4: W row (expert included) of the row-major e4m3 scale
 
 
 class _BLoader(NamedTuple):
@@ -473,6 +474,9 @@ class _BLoader(NamedTuple):
     convert_scale: Callable | None = None
     # W resource starts at expert ``e`` (indices are within the expert).
     w_per_expert_base: bool = False
+    # nvfp4: gate|up rows interleaved, gate of output column c in
+    # W row 2c, up in 2c+1. col_pair_rows(*n_terms) -> (_BCol, _BCol) for that pair.
+    col_pair_rows: Callable | None = None
 
 
 # gfx942 MXFP4: E2M1 mag 0..7 as E4M3FNUZ fp8 bytes for one v_perm_b32.
@@ -576,6 +580,13 @@ def make_b_loader(
                  mxfp4 e8m0 per-1x32 scale layout (``shuffle_scale``); gfx950 only.
                  ``upconvert`` scales the codes to bf16 exactly (e4m3 x 2^k fits bf16),
                  so the MMA operand equals the bf16 upcast of the weight.
+      ``"nvfp4"`` NVFP4 as checkpoints store it, not preshuffled: e2m1
+                 codes row-major ``[E, N_OUT, K/2]`` (low nibble = lower K) + e4m3
+                 per-1x16 scales row-major ``[E, N_OUT, K/16]``; gfx950 only. ``upconvert``
+                 decodes the codes at scale 1.0, multiplies by the e4m3 scale in f32 and
+                 packs to bf16: e2m1 x e4m3 has at most 6 significant bits, so the operand
+                 is exact. The per-expert outer scale is applied by
+                 the stage (gemm1 ``arg_rowscale``, gemm2 ``sorted_weights``).
 
     ``expert_off``/``inter``-style N arithmetic stays with the caller: it hands ``col``
     the 16-wide N block base and gets back everything the loaders need.
@@ -592,12 +603,18 @@ def make_b_loader(
     _is_bf16 = w_dtype == "bf16"
     _is_fp8 = w_dtype == "fp8"
     _is_fp4 = w_dtype == "fp4"
+    _is_nvfp4 = w_dtype == "nvfp4"
     _is_gfx942 = str(rocm_arch).startswith("gfx942")
     assert not (_is_fp8 and _is_gfx942), "fp8 (MXFP8) W needs gfx950 cvt_scalef32"
     assert not _is_fp8 or TILE_K % 128 == 0, "fp8 W needs TILE_K % 128 == 0"
     # 4-bit W bytes: one 32-bit buffer over them mis-addresses experts past 4 GiB.
     _w_bytes = NE * N_OUT * (K // 2)
     assert not (_is_int4 and _w_bytes > 0xFFFFFFFF), "int4 W past 4 GiB: not re-based"
+    assert not (
+        _is_nvfp4 and _is_gfx942
+    ), "nvfp4 W needs gfx950 cvt_scalef32_pk_f32_fp4"
+    assert not (_is_nvfp4 and _w_bytes > 0xFFFFFFFF), "nvfp4 W past 4 GiB: not re-based"
+    assert not _is_nvfp4 or K % 32 == 0, "nvfp4 W needs K % 32 == 0"
     # W tensors whose per-expert base is folded into the buffer resource address.
     _w_per_expert_base = _is_bf16 or _is_fp8 or (_is_fp4 and _w_bytes > 0xFFFFFFFF)
     # Emitted before the layouts/resources below: this is where the stages used to
@@ -618,6 +635,15 @@ def make_b_loader(
         (N_OUT // 16, bl_k0, 4, 16, 16),
         (bl_stride_n0, bl_stride_k0, bl_stride_klane, 16, 1),
     )
+    if const_expr(_is_nvfp4):
+        # nvfp4 W is the checkpoint's row-major [E*N_OUT, K/2] bytes: the coordinates
+        # (n_blk, k0, klane, n_intra, byte) of the mxfp4 layout above with row-major
+        # strides, so load_b_raw is shared. A lane's dwordx4 holds 32 consecutive K of
+        # its row, K = k0*128 + klane*32 + [0, 32), the mxfp4 K order.
+        layout_b = fx.make_layout(
+            (N_OUT // 16, bl_k0, 4, 16, 16),
+            (16 * K_HALF, 64, 16, K_HALF, 1),
+        )
     # int4 W: OLD-kernel preshuffle, kpack=8 (K16/klane slot), strides (n0,512,128,8,1);
     # one MFMA-K32 = two klane slots 128B apart, bytes interleaved-by-4
     # (byte j = K_j | K_{j+4}<<4).
@@ -686,6 +712,9 @@ def make_b_loader(
     if _is_int4:
         # int4 groupwise scale buffer (E, G//2, N_OUT, 2) bf16 -> G//2 dwords per N.
         _sw_bytes = NE * N_OUT * _g_half * 4
+    elif _is_nvfp4:
+        # nvfp4 e4m3 per-1x16 scale, row-major [E*N_OUT, K/16] bytes.
+        _sw_bytes = NE * N_OUT * (K // 16)
     else:
         _sw_bytes = NE * N_OUT * (scale_k_padded // 32)
     # bf16 W has no scale buffer; sw_tiles unused (arg_bscale is a dummy pointer). Scale
@@ -724,6 +753,8 @@ def make_b_loader(
             return {}
         if const_expr(_is_int4):
             return {"sc_n": col_g}  # int4 indexes N WITHIN the expert
+        if const_expr(_is_nvfp4):
+            return {"sc_row": expert_off + col_g}  # nvfp4: W row, expert included
         return {
             "sc_blk": ng // fx.Int32(32),
             "sc_pack": (ng // fx.Int32(16)) % fx.Int32(2),
@@ -757,6 +788,19 @@ def make_b_loader(
         return (
             _BCol(blk_g, intra_g, **_scale_fields(ng, col_g)),
             _BCol(blk_u, intra_u, **_scale_fields(nu, col_g + shift)),
+        )
+
+    def col_pair_rows(*n_terms):
+        """nvfp4 gate|up pair of interleaved rows: output column c = sum(n_terms) + lane
+        has its gate in W row 2c and its up in row 2c+1."""
+        col_g = _sum(n_terms[0], n_terms[1:]) + lane_mod_16
+        row_g = expert_off + col_g * fx.Int32(2)
+        row_u = row_g + fx.Int32(1)
+        blk_g, intra_g = row_g // fx.Int32(16), row_g % fx.Int32(16)
+        blk_u, intra_u = row_u // fx.Int32(16), row_u % fx.Int32(16)
+        return (
+            _BCol(blk_g, intra_g, sc_row=row_g),
+            _BCol(blk_u, intra_u, sc_row=row_u),
         )
 
     # ---- B (mxfp4 W) raw load: dwordx4 -> v4i32 (8 fp4 per i32) ----------------
@@ -918,6 +962,33 @@ def make_b_loader(
             scales.append((adj_ku % fx.Int32(2) == fx.Int32(0)).select(lo, hi))
         return scales
 
+    def load_b_scale_nvfp4(base_k, row):
+        # A lane's 32 K of 128-K block k0 (K = k0*128 + klane*32 + [0, 32)) span two
+        # 16-K scale groups, adjacent bytes of the row-major e4m3 scale: one dword per
+        # 128-K block, its 16-bit half chosen by (byte offset & 2), decoded by one
+        # cvt_pk_f32_fp8 (OCP e4m3 on gfx950). K micro-steps ku % 4 in {0, 1} take the
+        # first group's scale, {2, 3} the second's.
+        scales = []
+        cache = {}
+        row_off = row * fx.Int32(K // 16)
+        for ku in range_constexpr(k_unroll):
+            _k0_blk = ku // 4
+            if _k0_blk not in cache:
+                off = fx.Int32(
+                    row_off
+                    + base_k // fx.Int32(16)
+                    + fx.Int32(_k0_blk * 8)
+                    + lane_div_16 * fx.Int32(2)
+                )
+                packed = _buffer_i32_scalar_read(
+                    sw_tiles, off.shrui(fx.Int32(2)), sw_read_atom
+                )
+                half = fx.Int32(packed).shrui((off & fx.Int32(2)) * fx.Int32(8))
+                pair = fx.Vector(rocdl.cvt_pk_f32_fp8(T.f32x2, _raw(half), False))
+                cache[_k0_blk] = (fx.Float32(pair[0]), fx.Float32(pair[1]))
+            scales.append(cache[_k0_blk][(ku % 4) // 2])
+        return scales
+
     vec2_bf16 = T.vec(2, T.bf16)
 
     def upconvert_b(raw, ku, scale_f32):
@@ -938,6 +1009,21 @@ def make_b_loader(
                     i32s.append(fx.Vector(p).bitcast(fx.Int32)[0])
             v4i32 = fx.Vector.from_elements([_raw(x) for x in i32s], fx.Int32)
             return v4i32.bitcast(fx.BFloat16)  # v8bf16
+        if const_expr(_is_nvfp4):
+            # 8 e2m1 codes (low nibble = lower K) decoded at scale 1.0 (exact; the
+            # scaled convert at a non-power-of-two e4m3 scale is not), times the e4m3
+            # block scale in f32 (exact: <= 6 significant bits), to v8bf16 (exact).
+            src = _raw(raw[ku // 4][ku % 4])
+            one = _raw(fx.Float32(1.0))
+            s = fx.Float32(scale_f32)
+            f32s = []
+            for sel in range_constexpr(4):
+                p = fx.Vector(rocdl.cvt_scalef32_pk_f32_fp4(T.f32x2, src, one, sel))
+                f32s.append(fx.Float32(p[0]) * s)
+                f32s.append(fx.Float32(p[1]) * s)
+            return fx.Vector.from_elements([_raw(x) for x in f32s], fx.Float32).to(
+                fx.BFloat16
+            )
         i32_val = _raw(raw[ku // 4][ku % 4])
         if const_expr(_is_int4):
             return _int4_nibble_to_bf16x8(
@@ -974,6 +1060,8 @@ def make_b_loader(
             return [None] * k_unroll
         if const_expr(_is_int4):
             return load_b_scale_int4(base_k, col.sc_n)
+        if const_expr(_is_nvfp4):
+            return load_b_scale_nvfp4(base_k, col.sc_row)
         return load_b_scale(base_k, col.sc_blk, col.sc_pack)
 
     def load_b_scale_raw(base_k, mni):
@@ -1024,4 +1112,5 @@ def make_b_loader(
         load_scale_raw=load_scale_raw,
         convert_scale=convert_scale,
         w_per_expert_base=_w_per_expert_base,
+        col_pair_rows=col_pair_rows,
     )

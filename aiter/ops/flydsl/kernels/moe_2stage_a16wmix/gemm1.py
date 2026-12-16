@@ -6,6 +6,7 @@ import functools
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
+from flydsl.expr import math as fxmath
 from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
@@ -17,7 +18,11 @@ from aiter.ops.flydsl.kernels.act import (
     silu_mul_batch,
     situ_params,
 )
-from aiter.ops.flydsl.kernels.mxfp4_gemm_common import lds_typed_ptr, lds_vec_load
+from aiter.ops.flydsl.kernels.mxfp4_gemm_common import (
+    global_typed_ptr,
+    lds_typed_ptr,
+    lds_vec_load,
+)
 from aiter.ops.flydsl.kernels.tensor_shim import _to_raw as _raw
 
 from .utils import (
@@ -34,6 +39,21 @@ from .utils import (
 # =============================================================================
 # Stage1 (gate+up GEMM + SiLU/SiTUv2)
 # =============================================================================
+
+
+def _softcap_situ(g, u, gate_cap, up_cap):
+    """Inkling2's softcapped SiTU:
+    ``(gate_cap * tanh(g / gate_cap) * sigmoid(g)) * (up_cap * tanh(u / up_cap))`` with
+    correctly rounded divisions, the device-library tanh and
+    ``sigmoid(g) = 1 / (1 + exp2(-g * log2(e)))``, matching the model's reference
+    implementation. Not the shared
+    ``situ_mul`` (act.py), whose ``(1 - e) / (1 + e)`` tanh cancels for small arguments
+    and whose ``x * rcp`` division is not correctly rounded."""
+    one = fx.Float32(1.0)
+    sig = one / (one + fx.Float32(fxmath.exp2(g * fx.Float32(-1.4426950408889634))))
+    gate = gate_cap * fx.Float32(fxmath.tanh(g / gate_cap))
+    up = up_cap * fx.Float32(fxmath.tanh(u / up_cap))
+    return (gate * sig) * up
 
 
 def _gemm1_body_a16w4(
@@ -67,6 +87,7 @@ def _gemm1_body_a16w4(
     rocm_arch="",
     prefetch=1,
     dense=False,
+    arg_rowscale=None,
 ):
     """a16w4/a16wi4/a16w16 (bf16 A x mxfp4/int4/bf16 W) fused stage1 gemm1 body.
 
@@ -236,6 +257,11 @@ def _gemm1_body_a16w4(
                     sc_pack=fx.Int32(1),
                 )
             )
+        elif const_expr(w_dtype == "nvfp4"):
+            # nvfp4 w13: gate of output column c in W row 2c, up in 2c+1.
+            _cg, _cu = b_loader.col_pair_rows(by_n, n_tile_base, _ni16)
+            cols_gate.append(_cg)
+            cols_up.append(_cu)
         else:
             _cg, _cu = b_loader.col_pair(by_n, n_tile_base, _ni16, shift=inter_i32)
             cols_gate.append(_cg)
@@ -439,9 +465,18 @@ def _gemm1_body_a16w4(
             valid = token < i32_ntok
             if const_expr(k_wave > 1):
                 valid = valid & _is_primary
+            if const_expr(arg_rowscale is not None):
+                # nvfp4: (expert outer scale, routing weight) of this sorted row.
+                _rs = global_typed_ptr(arg_rowscale, T.f32)
+                row_es = fx.Float32(_rs[sorted_row * fx.Int32(2)])
+                row_gamma = fx.Float32(_rs[sorted_row * fx.Int32(2) + fx.Int32(1)])
             for ni in range_constexpr(num_acc_n):
                 g = fx.Float32(fx.Vector(fx.memref_load_vec(acc_gate[mi][ni]))[ii])
                 u = fx.Float32(fx.Vector(fx.memref_load_vec(acc_up[mi][ni]))[ii])
+                if const_expr(arg_rowscale is not None):
+                    # Expert outer scale, before the bf16 rounding.
+                    g = g * row_es
+                    u = u * row_es
                 if const_expr(activation_bf16):
                     g = g.to(fx.BFloat16).to(fx.Float32)
                     u = u.to(fx.BFloat16).to(fx.Float32)
@@ -450,8 +485,13 @@ def _gemm1_body_a16w4(
                 if const_expr(act == "silu"):
                     g, u = clamp_gate_up(g, u, situ.neg_clamp_limit)
                     y = silu_mul_batch([g], [u])[0]
+                elif const_expr(act == "softcap_situ"):
+                    y = _softcap_situ(g, u, situ.beta, situ.linear_beta)
                 else:
                     y = gate_up_act(act, [g], [u], situ)[0]
+                if const_expr(arg_rowscale is not None):
+                    # Routing weight, before the bf16 rounding.
+                    y = y * row_gamma
                 yb = y.to(fx.BFloat16)
                 out_idx = sorted_row * inter_i32 + col_g_list[ni]
                 buffer_ops.buffer_store(yb, _raw(out_rsrc), _raw(out_idx), mask=valid)
@@ -559,11 +599,15 @@ def compile_gemm1_a16w4_port(
         "fp4",
         "int4",
         "bf16",
-    ), f"w_dtype must be 'mxfp4', 'int4' or 'bf16', got {w_dtype!r}"
-    if w_dtype in ("fp4", "int4") and (TILE_K <= 0 or TILE_K % 128):
+        "nvfp4",
+    ), f"w_dtype must be 'mxfp4', 'int4', 'bf16' or 'nvfp4', got {w_dtype!r}"
+    if w_dtype in ("fp4", "int4", "nvfp4") and (TILE_K <= 0 or TILE_K % 128):
         raise ValueError(
             f"{w_dtype} TILE_K must be a positive multiple of 128, got {TILE_K}"
         )
+    assert not (
+        w_dtype == "nvfp4" and shared_tile_n is not None
+    ), "w_dtype='nvfp4' has no shared-expert prologue"
     assert w_layout in (
         "standard",
         "guinterleave",
@@ -624,9 +668,12 @@ def compile_gemm1_a16w4_port(
         "silu_clamped",
         "swiglu",
         "situv2",
+        "softcap_situ",
     ), f"unsupported a16w4 gemm1 activation: {act!r}"
-    if activation_bf16 and act != "silu_clamped":
-        raise ValueError("activation_bf16 requires act='silu_clamped'")
+    if activation_bf16 and act not in ("silu_clamped", "situv2", "softcap_situ"):
+        raise ValueError(
+            "activation_bf16 requires act='silu_clamped', 'situv2' or 'softcap_situ'"
+        )
     _act_tag = "" if act == "silu" else f"_{act}"
     if activation_bf16:
         _act_tag += "_abf16"
@@ -795,6 +842,130 @@ def compile_gemm1_a16w4_port(
     launch_gemm1.compile_hints = {
         "llvm_options": {"greedy-reverse-local-assignment": True},
     }
+
+    if w_dtype == "nvfp4":
+        # nvfp4 (layout in utils.make_b_loader) adds one pointer,
+        # ``arg_rowscale``: f32 (expert outer scale, routing weight) per sorted row. The
+        # epilogue multiplies the accumulators by the first before the bf16 rounding and
+        # the activation by the second after it. Its own kernel and launch signature;
+        # the other formats keep theirs.
+        @flyc.kernel(
+            name=f"gemm1_a16w4_port_{name_suffix}", known_block_size=[256, 1, 1]
+        )
+        def gemm1_kernel_nvfp4(
+            arg_x: fx.Int64,
+            arg_bq: fx.Int64,
+            arg_bscale: fx.Int64,
+            arg_eids: fx.Int64,
+            arg_cumsum: fx.Int64,
+            arg_mind: fx.Int64,
+            i32_ntok: fx.Int32,
+            f32_situ_beta: fx.Float32,
+            f32_situ_beta_rcp: fx.Float32,
+            f32_situ_linbeta: fx.Float32,
+            f32_situ_linbeta_rcp: fx.Float32,
+            f32_swiglu_limit: fx.Float32,
+            arg_rowscale: fx.Int64,
+            arg_out: fx.Int64,
+        ):
+            lds_raw_ptr = fx.SharedAllocator().allocate(SharedStorage).peek().raw.ptr
+            tx_i32 = fx.Int32(gpu.thread_id("x"))
+            bx_i32 = fx.Int32(gpu.block_id("x"))
+            lane = tx_i32 % 64
+            wave = rocdl.readfirstlane(T.i32, tx_i32 // 64)
+            cumsum0 = _global_i32_at(arg_cumsum, fx.Int32(0))
+            total_m_blocks = cumsum0 // fx.Int32(BM)
+            bound = total_m_blocks * fx.Int32(NUM_N_BLOCKS)
+            _SW = xcd_swizzle
+            _xcd = xcd_tile_map(bound, total_m_blocks, NUM_N_BLOCKS, _SW)
+            if bx_i32 < bound:
+                if const_expr(_SW > 0):
+                    _tile = _xcd(bx_i32)
+                else:
+                    _tile = bx_i32
+                _situ = situ_params(
+                    f32_situ_beta,
+                    f32_situ_beta_rcp,
+                    f32_situ_linbeta,
+                    f32_situ_linbeta_rcp,
+                    f32_swiglu_limit,
+                )
+                _gemm1_body_a16w4(
+                    lds_raw_ptr,
+                    arg_x,
+                    arg_bq,
+                    arg_bscale,
+                    arg_eids,
+                    arg_mind,
+                    arg_cumsum,
+                    arg_out,
+                    _tile,
+                    lane,
+                    wave,
+                    i32_ntok,
+                    _situ,
+                    BM=BM,
+                    TILE_N=TILE_N,
+                    TILE_K=TILE_K,
+                    K=_K,
+                    INTER=_INTER,
+                    NE=NE,
+                    TOPK=TOPK,
+                    act=act,
+                    b_cache_mod=b_cache_mod,
+                    w_dtype=w_dtype,
+                    w_layout=w_layout,
+                    k_wave=k_wave,
+                    activation_bf16=activation_bf16,
+                    rocm_arch=rocm_arch,
+                    prefetch=prefetch,
+                    arg_rowscale=arg_rowscale,
+                )
+
+        @flyc.jit
+        def launch_gemm1_nvfp4(
+            arg_x: fx.Int64,
+            arg_bq: fx.Int64,
+            arg_bscale: fx.Int64,
+            arg_eids: fx.Int64,
+            arg_cumsum: fx.Int64,
+            arg_mind: fx.Int64,
+            i32_ntok: fx.Int32,
+            i32_grid: fx.Int32,
+            f32_situ_beta: fx.Float32,
+            f32_situ_beta_rcp: fx.Float32,
+            f32_situ_linbeta: fx.Float32,
+            f32_situ_linbeta_rcp: fx.Float32,
+            f32_swiglu_limit: fx.Float32,
+            arg_rowscale: fx.Int64,
+            arg_out: fx.Int64,
+            stream: fx.Stream,
+        ):
+            grid_x = fx.Int64(i32_grid)
+            gemm1_kernel_nvfp4(
+                arg_x,
+                arg_bq,
+                arg_bscale,
+                arg_eids,
+                arg_cumsum,
+                arg_mind,
+                i32_ntok,
+                f32_situ_beta,
+                f32_situ_beta_rcp,
+                f32_situ_linbeta,
+                f32_situ_linbeta_rcp,
+                f32_swiglu_limit,
+                arg_rowscale,
+                arg_out,
+                value_attrs=(
+                    {"rocdl.waves_per_eu": waves_per_eu} if waves_per_eu else None
+                ),
+            ).launch(grid=(grid_x, 1, 1), block=(256, 1, 1), stream=stream)
+
+        launch_gemm1_nvfp4.compile_hints = {
+            "llvm_options": {"greedy-reverse-local-assignment": True},
+        }
+        return launch_gemm1_nvfp4
 
     if shared_tile_n is None:
         return launch_gemm1
